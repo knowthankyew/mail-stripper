@@ -6,6 +6,15 @@ async function runE2ETests(page, baseUrl = 'http://localhost:5001') {
   console.log(`\n🚀 Starting mailStripper Playwright E2E Tests on ${baseUrl}...\n`);
   let passed = 0;
   let total = 0;
+  const allowedOrigin = new URL(baseUrl).origin;
+  const externalRequests = [];
+
+  page.on('request', (req) => {
+    const reqUrl = req.url();
+    if (!reqUrl.startsWith(allowedOrigin) && !reqUrl.startsWith('data:') && !reqUrl.startsWith('blob:')) {
+      externalRequests.push(reqUrl);
+    }
+  });
 
   async function test(name, fn) {
     total++;
@@ -35,9 +44,14 @@ async function runE2ETests(page, baseUrl = 'http://localhost:5001') {
     await privacyBtn.click();
     await page.waitForSelector('#privacyModal[open]', { timeout: 2000 });
 
-    // Verify Audit Content
-    const extConn = await page.textContent('#auditExtConn');
-    assert(extConn.includes('0') || extConn.includes('Air-Gapped'), `Expected zero external connections, got: ${extConn}`);
+    // Wait for /api/strip/privacy-audit response to populate #auditExtConn and assert exact text
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#auditExtConn');
+      return el && el.textContent && el.textContent.includes('Air-Gapped:');
+    }, { timeout: 5000 });
+    const extConn = (await page.textContent('#auditExtConn')).trim();
+    assert.strictEqual(extConn, '0 (Air-Gapped: Yes)', `Expected exact zero external connections text, got: ${extConn}`);
+    assert.deepStrictEqual(externalRequests, [], `Expected zero external network requests, observed: ${JSON.stringify(externalRequests)}`);
 
     // Close Modal
     await page.click('#closePrivacyModalBtn');
@@ -326,6 +340,7 @@ Lead Security Auditor`;
     assert.strictEqual(page.context().pages().length, pagesBefore, 'Clicking defanged link must not open a new tab');
   });
 
+  assert.deepStrictEqual(externalRequests, [], `Expected zero external network requests across E2E run, observed: ${JSON.stringify(externalRequests)}`);
   console.log(`\n🎉 All ${passed}/${total} Playwright E2E Tests Passed Successfully!\n`);
 }
 

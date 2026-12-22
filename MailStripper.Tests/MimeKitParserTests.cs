@@ -124,13 +124,68 @@ public class MimeKitParserTests
     {
         var store = new MemoryAttachmentStore();
         var sessionId = "test_cleanup_session";
-        store.Store(sessionId, new List<AttachmentData>
+        var attachment = new AttachmentData
         {
-            new AttachmentData { Index = 0, Id = "0", FileName = "file.txt", ContentType = "text/plain", Data = [1, 2, 3] }
-        });
+            Index = 0,
+            Id = "0",
+            FileName = "file.txt",
+            ContentType = "text/plain",
+            Data = [1, 2, 3]
+        };
+
+        store.Store(sessionId, new List<AttachmentData> { attachment });
 
         Assert.True(store.HasAttachments(sessionId));
-        store.Dispose(); // Should terminate background loop cleanly without throw
+        var retrieved = store.GetAttachment(sessionId, 0);
+        Assert.NotNull(retrieved);
+        Assert.Equal("file.txt", retrieved.FileName);
+        Assert.Equal(new byte[] { 1, 2, 3 }, retrieved.Data);
+
+        store.Dispose();
+        Assert.False(store.HasAttachments(sessionId));
+        Assert.Null(store.GetAttachment(sessionId, 0));
+        Assert.True(store.CleanupTaskCompleted);
+        Assert.All(attachment.Data, b => Assert.Equal(0, b));
+
+        Assert.Throws<ObjectDisposedException>(() =>
+            store.Store(sessionId, new List<AttachmentData> { attachment }));
+
+        var secondDisposeException = Record.Exception(() => store.Dispose());
+        Assert.Null(secondDisposeException);
+        Assert.True(store.CleanupTaskCompleted);
+
+        // Concurrent Store vs Dispose race must never leave retrievable or unzeroed attachments behind
+        for (int iter = 0; iter < 50; iter++)
+        {
+            var raceStore = new MemoryAttachmentStore();
+            var raceBuffers = Enumerable.Range(0, 8)
+                .Select(i => new byte[] { (byte)(i + 1), 0xAA, 0xBB, 0xCC })
+                .ToList();
+            var raceTask = Task.Run(() =>
+            {
+                for (int i = 0; i < raceBuffers.Count; i++)
+                {
+                    try
+                    {
+                        raceStore.Store($"race_{i}", new[]
+                        {
+                            new AttachmentData { Index = 0, Id = "0", FileName = "s.bin", ContentType = "application/octet-stream", Data = raceBuffers[i] }
+                        });
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                }
+            });
+            raceStore.Dispose();
+            raceTask.GetAwaiter().GetResult();
+            for (int i = 0; i < raceBuffers.Count; i++)
+            {
+                Assert.False(raceStore.HasAttachments($"race_{i}"));
+                Assert.Null(raceStore.GetAttachment($"race_{i}", 0));
+            }
+        }
     }
 
     [Fact]

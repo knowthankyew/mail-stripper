@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using MailStripper.Models;
 
 namespace MailStripper.Services;
@@ -12,20 +13,25 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
     private readonly TimeSpan _retention = TimeSpan.FromMinutes(45);
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _cleanupLoop;
+    private readonly object _lifecycleLock = new();
+    private int _disposed;
+
+    internal bool CleanupTaskCompleted => _cleanupLoop.IsCompleted;
 
     public MemoryAttachmentStore()
     {
-        _cleanupLoop = Task.Run(PeriodicCleanupLoopAsync);
+        var token = _cts.Token;
+        _cleanupLoop = Task.Run(() => PeriodicCleanupLoopAsync(token));
     }
 
-    private async Task PeriodicCleanupLoopAsync()
+    private async Task PeriodicCleanupLoopAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5));
-        while (!_cts.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)
         {
             try
             {
-                await timer.WaitForNextTickAsync(_cts.Token);
+                await timer.WaitForNextTickAsync(ct);
                 CleanupExpired();
             }
             catch (OperationCanceledException)
@@ -35,15 +41,65 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
         }
     }
 
+    private static void ZeroSessionBuffers(SessionContainer? session)
+    {
+        if (session is null)
+        {
+            return;
+        }
+        foreach (var item in session.Items)
+        {
+            if (item.Data is { Length: > 0 })
+            {
+                CryptographicOperations.ZeroMemory(item.Data);
+            }
+        }
+    }
+
     public void Store(string sessionId, IEnumerable<AttachmentData> attachments)
     {
         CleanupExpired();
         var list = attachments.ToList();
-        _cache[sessionId] = new SessionContainer(DateTime.UtcNow, list);
+        var nextContainer = new SessionContainer(DateTime.UtcNow, list);
+        SessionContainer? replaced = null;
+
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            if (_cache.TryGetValue(sessionId, out var existing))
+            {
+                replaced = existing;
+            }
+            _cache[sessionId] = nextContainer;
+        }
+
+        if (replaced is not null)
+        {
+            var nextRefs = new HashSet<byte[]>(ReferenceEqualityComparer.Instance);
+            foreach (var item in list)
+            {
+                if (item.Data is { Length: > 0 })
+                {
+                    nextRefs.Add(item.Data);
+                }
+            }
+            foreach (var oldItem in replaced.Items)
+            {
+                if (oldItem.Data is { Length: > 0 } && !nextRefs.Contains(oldItem.Data))
+                {
+                    CryptographicOperations.ZeroMemory(oldItem.Data);
+                }
+            }
+        }
     }
 
     public AttachmentData? GetAttachment(string sessionId, int index)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
         CleanupExpired();
         if (_cache.TryGetValue(sessionId, out var container))
         {
@@ -57,6 +113,11 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
 
     public AttachmentData? GetAttachmentById(string sessionId, string attachmentId)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
         if (_cache.TryGetValue(sessionId, out var container))
         {
             return container.Items.FirstOrDefault(a => a.Id == attachmentId);
@@ -66,12 +127,17 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
 
     public bool HasAttachments(string sessionId)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
         return _cache.TryGetValue(sessionId, out var container) && container.Items.Count > 0;
     }
 
     public byte[]? CreateZipArchive(string sessionId, string emailSubject)
     {
-        if (!_cache.TryGetValue(sessionId, out var container) || container.Items.Count == 0)
+        if (Volatile.Read(ref _disposed) != 0 || !_cache.TryGetValue(sessionId, out var container) || container.Items.Count == 0)
         {
             return null;
         }
@@ -116,7 +182,10 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
         {
             if (_cache.TryGetValue(key, out var session) && session.CreatedAt < cutoff)
             {
-                _cache.TryRemove(key, out _);
+                if (_cache.TryRemove(key, out var removed))
+                {
+                    ZeroSessionBuffers(removed);
+                }
             }
         }
     }
@@ -130,8 +199,33 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
 
     public void Dispose()
     {
+        List<SessionContainer> toZero;
+        lock (_lifecycleLock)
+        {
+            if (_disposed != 0)
+            {
+                return;
+            }
+            _disposed = 1;
+            toZero = _cache.Values.ToList();
+            _cache.Clear();
+        }
+
         _cts.Cancel();
+        try
+        {
+            _cleanupLoop.Wait(TimeSpan.FromMilliseconds(250));
+        }
+        catch (AggregateException ex) when (ex.InnerExceptions.All(e => e is OperationCanceledException))
+        {
+            // Expected when background cleanup loop observes cancellation
+        }
+
         _cts.Dispose();
+        foreach (var session in toZero)
+        {
+            ZeroSessionBuffers(session);
+        }
         GC.SuppressFinalize(this);
     }
 }
