@@ -1,6 +1,6 @@
 <!-- diagram-meta
-  last-validated: 2026-11-27
-  validated-commit: 7ebadcd
+  last-validated: 2026-12-22
+  validated-commit: 4f504c1
   covers: [MailStripper/**, MailStripper.Tests/**]
   generated-by: manual
 -->
