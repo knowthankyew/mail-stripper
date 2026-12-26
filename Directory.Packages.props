@@ -4,7 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Core Dependencies -->
-    <PackageVersion Include="MimeKit" Version="5.1.0" />
+    <PackageVersion Include="MimeKit" Version="5.2.0" />
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="11.0.1" />
 
     <!-- Test Dependencies -->
