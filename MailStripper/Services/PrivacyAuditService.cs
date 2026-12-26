@@ -130,9 +130,11 @@ public class PrivacyAuditService
         return results;
     }
 
-    private static IReadOnlyList<(IPEndPoint Local, IPEndPoint Remote, TcpState State)> GetCurrentProcessTcpConnections()
+    internal static IReadOnlyList<(IPEndPoint Local, IPEndPoint Remote, TcpState State)> GetCurrentProcessTcpConnections(
+        bool isMacOS,
+        bool isLinux)
     {
-        if (OperatingSystem.IsMacOS())
+        if (isMacOS)
         {
             var pid = Environment.ProcessId;
             var psi = new ProcessStartInfo
@@ -176,13 +178,16 @@ public class PrivacyAuditService
             }
         }
 
-        if (OperatingSystem.IsLinux())
+        if (isLinux)
         {
             return GetLinuxProcessTcpConnections();
         }
 
         throw new PlatformNotSupportedException("Per-process socket enumeration is not supported on this OS without an injected provider.");
     }
+
+    private static IReadOnlyList<(IPEndPoint Local, IPEndPoint Remote, TcpState State)> GetCurrentProcessTcpConnections() =>
+        GetCurrentProcessTcpConnections(OperatingSystem.IsMacOS(), OperatingSystem.IsLinux());
 
     private static IReadOnlyList<(IPEndPoint Local, IPEndPoint Remote, TcpState State)> GetLinuxProcessTcpConnections()
     {

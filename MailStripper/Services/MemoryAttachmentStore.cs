@@ -41,6 +41,17 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
         }
     }
 
+    private static AttachmentData CloneAttachment(AttachmentData src) => new()
+    {
+        Index = src.Index,
+        Id = src.Id,
+        FileName = src.FileName,
+        ContentType = src.ContentType,
+        Data = src.Data is { Length: > 0 } ? src.Data.ToArray() : Array.Empty<byte>(),
+        IsInline = src.IsInline,
+        ContentId = src.ContentId,
+    };
+
     private static void ZeroSessionBuffers(SessionContainer? session)
     {
         if (session is null)
@@ -95,34 +106,37 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
 
     public AttachmentData? GetAttachment(string sessionId, int index)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        CleanupExpired();
+        lock (_lifecycleLock)
         {
+            if (_disposed != 0)
+            {
+                return null;
+            }
+            if (_cache.TryGetValue(sessionId, out var container) && index >= 0 && index < container.Items.Count)
+            {
+                return CloneAttachment(container.Items[index]);
+            }
             return null;
         }
-
-        CleanupExpired();
-        if (_cache.TryGetValue(sessionId, out var container))
-        {
-            if (index >= 0 && index < container.Items.Count)
-            {
-                return container.Items[index];
-            }
-        }
-        return null;
     }
 
     public AttachmentData? GetAttachmentById(string sessionId, string attachmentId)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        CleanupExpired();
+        lock (_lifecycleLock)
         {
+            if (_disposed != 0)
+            {
+                return null;
+            }
+            if (_cache.TryGetValue(sessionId, out var container))
+            {
+                var found = container.Items.FirstOrDefault(a => a.Id == attachmentId);
+                return found is null ? null : CloneAttachment(found);
+            }
             return null;
         }
-
-        if (_cache.TryGetValue(sessionId, out var container))
-        {
-            return container.Items.FirstOrDefault(a => a.Id == attachmentId);
-        }
-        return null;
     }
 
     public bool HasAttachments(string sessionId)
@@ -137,9 +151,17 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
 
     public byte[]? CreateZipArchive(string sessionId, string emailSubject)
     {
-        if (Volatile.Read(ref _disposed) != 0 || !_cache.TryGetValue(sessionId, out var container) || container.Items.Count == 0)
+        CleanupExpired();
+        List<(string FileName, int Index, byte[] Data)> snapshot;
+        lock (_lifecycleLock)
         {
-            return null;
+            if (_disposed != 0 || !_cache.TryGetValue(sessionId, out var container) || container.Items.Count == 0)
+            {
+                return null;
+            }
+            snapshot = container.Items
+                .Select(item => (item.FileName, item.Index, item.Data is { Length: > 0 } ? item.Data.ToArray() : Array.Empty<byte>()))
+                .ToList();
         }
 
         using var memoryStream = new MemoryStream();
@@ -147,12 +169,12 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
         {
             var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var item in container.Items)
+            foreach (var (rawFileName, itemIndex, dataCopy) in snapshot)
             {
-                var safeName = SanitizeFileName(item.FileName);
+                var safeName = SanitizeFileName(rawFileName);
                 if (string.IsNullOrWhiteSpace(safeName))
                 {
-                    safeName = $"attachment_{item.Index + 1}.bin";
+                    safeName = $"attachment_{itemIndex + 1}.bin";
                 }
 
                 // Ensure unique file names within zip
@@ -168,7 +190,7 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
 
                 var entry = zip.CreateEntry(finalName, CompressionLevel.Optimal);
                 using var entryStream = entry.Open();
-                entryStream.Write(item.Data, 0, item.Data.Length);
+                entryStream.Write(dataCopy, 0, dataCopy.Length);
             }
         }
 
@@ -178,14 +200,30 @@ public class MemoryAttachmentStore : IAttachmentStore, IDisposable
     private void CleanupExpired()
     {
         var cutoff = DateTime.UtcNow - _retention;
-        foreach (var key in _cache.Keys)
+        List<SessionContainer>? removedContainers = null;
+        lock (_lifecycleLock)
         {
-            if (_cache.TryGetValue(key, out var session) && session.CreatedAt < cutoff)
+            if (_disposed != 0)
             {
-                if (_cache.TryRemove(key, out var removed))
+                return;
+            }
+            foreach (var key in _cache.Keys)
+            {
+                if (_cache.TryGetValue(key, out var session) && session.CreatedAt < cutoff)
                 {
-                    ZeroSessionBuffers(removed);
+                    if (_cache.TryRemove(key, out var removed))
+                    {
+                        removedContainers ??= new List<SessionContainer>();
+                        removedContainers.Add(removed);
+                    }
                 }
+            }
+        }
+        if (removedContainers is not null)
+        {
+            foreach (var removed in removedContainers)
+            {
+                ZeroSessionBuffers(removed);
             }
         }
     }

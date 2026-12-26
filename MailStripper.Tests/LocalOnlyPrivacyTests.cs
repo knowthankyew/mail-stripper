@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using MailStripper.Models;
 using MailStripper.Services;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -8,6 +9,10 @@ using Xunit;
 
 namespace MailStripper.Tests;
 
+[CollectionDefinition("TempDirExclusive", DisableParallelization = true)]
+public sealed class TempDirExclusiveCollection { }
+
+[Collection("TempDirExclusive")]
 public class LocalOnlyPrivacyTests
 {
     private sealed class NonVolatileTestAttachmentStore : IAttachmentStore
@@ -89,6 +94,32 @@ public class LocalOnlyPrivacyTests
         Assert.Matches("^[0-9a-f]{64}$", liveReport.CryptographicSignature);
         Assert.NotEqual(report.CryptographicSignature, liveReport.CryptographicSignature);
 
+        // 2e. Live integration check: real default probe (lsof on macOS / /proc on Linux) observes a real loopback TCP socket owned by this process
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var ephemeralPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var client = new TcpClient();
+            var acceptTask = listener.AcceptTcpClientAsync();
+            client.Connect(IPAddress.Loopback, ephemeralPort);
+            using var accepted = acceptTask.GetAwaiter().GetResult();
+
+            var liveConnectedReport = new PrivacyAuditService(store, summarizer).GenerateReport();
+            Assert.True(liveConnectedReport.IsAirGapped);
+            Assert.Equal(0, liveConnectedReport.ExternalConnectionsCount);
+            Assert.Contains(
+                liveConnectedReport.ActiveConnections,
+                c => c.Contains($":{ephemeralPort}", StringComparison.Ordinal));
+        }
+
+        // 2f. Unsupported OS path must fail closed (IsAirGapped = false)
+        var unsupportedOsAudit = new PrivacyAuditService(
+            store,
+            summarizer,
+            () => PrivacyAuditService.GetCurrentProcessTcpConnections(isMacOS: false, isLinux: false));
+        var unsupportedOsReport = unsupportedOsAudit.GenerateReport();
+        Assert.False(unsupportedOsReport.IsAirGapped);
+
         // 3. Negative control: non-MemoryAttachmentStore must NOT report ZeroDiskWritesVerified = true
         var diskAudit = new PrivacyAuditService(
             new NonVolatileTestAttachmentStore(),
@@ -117,7 +148,9 @@ public class LocalOnlyPrivacyTests
         Assert.Throws<InvalidOperationException>(() => unexpectedAudit.GenerateReport());
     }
 
-    [Fact]
+    // Runs inside the non-parallel TempDirExclusive collection to avoid racing other xUnit test classes
+    // writing to the global temp directory. Scope is specifically the OS temp directory during parse + zip.
+    [Fact(DisplayName = "ProcessingEmail_NeverWritesToGlobalTempDir")]
     public async Task ProcessingEmail_NeverWritesToTempDisk()
     {
         var tempDir = Path.GetFullPath(Path.GetTempPath());

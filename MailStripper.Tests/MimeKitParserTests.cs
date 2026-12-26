@@ -145,7 +145,9 @@ public class MimeKitParserTests
         Assert.False(store.HasAttachments(sessionId));
         Assert.Null(store.GetAttachment(sessionId, 0));
         Assert.True(store.CleanupTaskCompleted);
+        // Store-owned buffer is zeroed, while the cloned reader snapshot returned before Dispose remains intact.
         Assert.All(attachment.Data, b => Assert.Equal(0, b));
+        Assert.Equal(new byte[] { 1, 2, 3 }, retrieved.Data);
 
         Assert.Throws<ObjectDisposedException>(() =>
             store.Store(sessionId, new List<AttachmentData> { attachment }));
@@ -153,6 +155,41 @@ public class MimeKitParserTests
         var secondDisposeException = Record.Exception(() => store.Dispose());
         Assert.Null(secondDisposeException);
         Assert.True(store.CleanupTaskCompleted);
+
+        // Concurrent reader (GetAttachment + CreateZipArchive) vs Dispose race must never serve zeroed/corrupt bytes
+        var expectedPayload = new byte[] { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+        for (int iter = 0; iter < 50; iter++)
+        {
+            using var snapStore = new MemoryAttachmentStore();
+            var ownedBytes = expectedPayload.ToArray();
+            snapStore.Store("snap", new[]
+            {
+                new AttachmentData { Index = 0, Id = "0", FileName = "doc.bin", ContentType = "application/octet-stream", Data = ownedBytes }
+            });
+            AttachmentData? readCopy = null;
+            byte[]? zipCopy = null;
+            var readerTask = Task.Run(() =>
+            {
+                readCopy = snapStore.GetAttachment("snap", 0);
+                zipCopy = snapStore.CreateZipArchive("snap", "subject");
+            });
+            snapStore.Dispose();
+            readerTask.GetAwaiter().GetResult();
+            if (readCopy is not null)
+            {
+                Assert.Equal(expectedPayload, readCopy.Data);
+            }
+            if (zipCopy is not null)
+            {
+                using var msZip = new MemoryStream(zipCopy);
+                using var archive = new System.IO.Compression.ZipArchive(msZip, System.IO.Compression.ZipArchiveMode.Read);
+                var entry = Assert.Single(archive.Entries);
+                using var es = entry.Open();
+                using var outMs = new MemoryStream();
+                es.CopyTo(outMs);
+                Assert.Equal(expectedPayload, outMs.ToArray());
+            }
+        }
 
         // Concurrent Store vs Dispose race must never leave retrievable or unzeroed attachments behind
         for (int iter = 0; iter < 50; iter++)
